@@ -6,20 +6,35 @@
 - API (Render): https://ieq-black.onrender.com (`GET /api/v1/health` → 200)
 - Vitrine pública (API): https://ieq-black.onrender.com/api/v1/publico/vitrine/:slug
 
+## ⚠️ Incidente de 09/12/2026 — Postgres do Render inacessível
+- **Sintoma:** `GET /api/v1/health` → `{"status":"ok","database":"error"}` e a vitrine pública
+  respondia **HTTP 500**. Diagnóstico: `Can't reach database server at dpg-dbn6eq3bc2fs738m3t4g-a:5432`.
+- **Causa:** a instância Postgres do plano gratuito do Render (expira em ~30 dias) ficou
+  indisponível — **não é falha de código**.
+- **O que o código passou a fazer:**
+  - erro de banco → **HTTP 503** `{"error":"BancoIndisponivel"}` + `Retry-After` (nunca 500 nem mensagem técnica);
+  - vitrine pública mostra "temporariamente indisponível" com botão **Tentar novamente**;
+  - painel do Pastor ganhou a aba **Segurança** (backup + saúde do sistema);
+  - backup passou a ser **copiado para a nuvem** (bucket R2/B2) — o disco do Render é efêmero;
+  - backup criptografado no **formato OpenSSL** (`Salted__` + PBKDF2), restaurável com o
+    comando documentado no README (antes os backups da API **não** eram restauráveis assim).
+- **Ação pendente (painel do Render):** recriar o Postgres, atualizar `DATABASE_URL` com a
+  connection string **externa**, rodar `POST /api/v1/setup-db/sync` e restaurar o último backup
+  do bucket. Runbook completo no README.
+
 ## Status do Build (frontend)
 ```
 $ npm run build
-  vite v6.4.5 building for production...
   ✓ 1592 modules transformed
   ✓ PWA v0.21.2 - generateSW
-  ✓ precache 27 entries
+  ✓ precache 17 entries
 ```
 
 ## Status dos Testes (backend)
 ```
 $ npm test
-  ✓ 98 testes passando
-  ✓ 45 suites
+  ✓ 115 testes passando
+  ✓ 53 suites
   ✓ 0 falhas
   ✓ 0 cancelamentos
 ```
@@ -29,11 +44,13 @@ $ npm test
 - Segurança: `SETUP_SECRET` (rotas de manutenção), restrição de perfil `ADM`, aprovação de mídia
 - Leader Network: edição/exclusão de relatórios fechados
 - Auth & JWT
-- Backup (criptografia) e limpeza (retenção)
+- Backup (criptografia AES-256-CBC + PBKDF2 no formato OpenSSL, round-trip, formato legado) e cópia off-site (SigV4 validado contra o vetor oficial da AWS)
+- Resiliência: banco inacessível → 503 amigável (sem vazar host/porta)
 - Armazenamento
 - Mídia, aprovação, calendário e vitrine
 - Vitrine pública por slug (conteúdo publicado, agenda futura e rota sem autenticação)
 - Upload de mídia (campo "arquivo"/"arquivos", normalização, MIME real) e vídeo (pedaços, Range, rota pública)
+
 
 ## 🎬 Vídeo para a vitrine (upload de arquivo)
 - **Diagnóstico:** o backend convertia o vídeo inteiro em base64 dentro do JSON;
@@ -86,18 +103,25 @@ como bytes no Postgres e são servidos pela API:
 ## Retenção, Armazenamento e Backup (atualização)
 - **Prazo de retenção de fotos**: configurável pelo Pastor (1–365 dias, padrão 60) — `GET/PATCH /configuracoes/retencao` (`PASTOR`/`ADM`). Job de limpeza usa o prazo configurado (corrigido typo que quebrava a limpeza).
 - **Armazenamento**: métricas calculadas com dados reais do banco (`midia_arquivo_partes`, `arquivos_igreja`, fotos de relatórios).
-- **Backup**: rotina diária gera dump real (pg_dump ou exportação JSON das tabelas, sem bytes binários das partes), criptografa AES-256-CBC e grava em disco com retenção.
+- **Backup**: rotina diária (1x ao dia) gera dump real (pg_dump ou exportação JSON das tabelas, sem bytes binários das partes), criptografa em **AES-256-CBC + PBKDF2 no formato OpenSSL** (`Salted__`), grava em disco, **envia cópia para o bucket S3 (R2/B2)** e aplica a **retenção real no disco** (antes os `.enc` antigos nunca eram apagados).
+- **Cópia off-site**: cliente S3 próprio (assinatura SigV4 via `node:crypto`, sem SDK novo) — upload em streaming do arquivo criptografado + listagem do bucket. Sem `CLOUD_S3_*` configurado o sistema avisa (o backup fica só no disco efêmero).
+- **Painel Segurança (Pastor)**: nova aba com último backup, horas desde o backup, situação da cópia na nuvem e saúde do sistema (API/banco). `GET /configuracoes/backup/status` (PASTOR/ADM).
 
 ## Correções aplicadas (backend + frontend)
+- **Banco fora do ar**: erros de conexão do Prisma/Postgres viram **HTTP 503** `BancoIndisponivel` com mensagem amigável e `Retry-After` (antes: HTTP 500 com mensagem técnica e vazamento do host do banco).
+- **Vitrine pública indisponível**: mostra "temporariamente indisponível" com botão "Tentar novamente" (sem quebrar a página).
+- **ADM**: a aba "Gerenciar igreja" voltou a funcionar — `/midia/pendentes`, `/midia/:id/aprovar` e `/midia/:id/devolver` aceitam ADM (o serviço bloqueava só PASTOR e o `Promise.all` do painel quebrava inteiro).
+- **Painel ADM**: o card de backup exibia "desconhecido" ( lia campos que não existiam no backend) — agora mostra status, último backup e cópia na nuvem.
 - **Mídia**: upload em disco com limpeza de temporários; aprovação respeita o campo "precisaAprovacao" (quando desmarcado publica direto, quando marcado vai para o Pastor); MIDIA edita só o próprio conteúdo; await no delete; Range/sufixo e Content-Length corretos no streaming; autorização antes de metadados.
 - **Painéis**: relatórios (Pastor/Rede) sem `fotoUrl` base64 no payload — fotos carregadas sob demanda por URL assinada.
-- **Frontend**: seleção de arquivo de mídia corrigida (stale state) com `accept image/*,video/*`; sessão expirada encerra ao falhar refresh; slider de retenção ligado à API; status real do membro; erros de carregamento exibidos; correção de listeners PWA.
+- **Frontend**: seleção de arquivo de mídia corrigida (stale state) com `accept image/*,video/*`; sessão expirada encerra ao falhar refresh; slider de retenção ligado à API; status real do membro; erros de carregamento exibidos; correção de listeners PWA; imports mortos removidos (`Copy`/`ExternalLink` no PastorView).
 - **Swagger**: YAML corrigido (descrição com `:` entre aspas).
-- **Docker/Deploy**: frontend mapeado para porta 80 do nginx; Dockerfile do front com `npm run build`; `render.yaml` alinhado ao serviço real.
+- **Docker/Deploy**: frontend mapeado para porta 80 do nginx; Dockerfile do front com `npm run build`; `render.yaml` alinhado ao serviço real (com `CLOUD_S3_*` em `sync: false`).
 
 ## Qualidade do Code
 - Frontend: TypeScript/Vite build - SEM ERROS
-- Backend: Node.js com expressividade completa
+- Backend: `tsc --noEmit` - SEM ERROS
+- Node.js com expressividade completa
 - JSX syntax: Correta em todos os componentes
 - RBAC protection: Implementada corretamente
 - Conditional rendering: Sintaxe válida
@@ -113,4 +137,4 @@ como bytes no Postgres e são servidos pela API:
 
 ## Observações
 - Para rodar o backend localmente com banco real é necessária a *connection string externa* do Postgres do Render (o host interno não é acessível fora da rede do Render).
-- Alterações locais validadas (build + 98 testes) mas **não commitadas/pushadas** e nenhum deploy remoto foi disparado.
+- Lacunas conhecidas (próximas rodadas): retenção de fotos de relatório não apaga o base64 guardado no banco; líder de célula não tem histórico/edição de relatório (envio duplica); upload múltiplo de mídia é no-op; exclusão de igreja (ADM) não tem botão na tela; link "Copiar/Abrir" da vitrine só existe na aba Visual da equipe de Mídia.

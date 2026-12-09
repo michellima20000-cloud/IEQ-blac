@@ -1,16 +1,18 @@
 # ⛪ IEQ - Sistema de Gestão de Células, Mídia e Relatórios
 
-Sistema completo e desacoplado para igrejas com suporte a multi-tenant, gestão de células e redes, fluxo de aprovação de mídia, armazenamento local em MinIO com replicação para S3 na nuvem (Cloudflare R2 / Backblaze B2) e PWA mobile-first em React + Vite.
+Sistema completo e desacoplado para igrejas com suporte a multi-tenant, gestão de células e redes, fluxo de aprovação de mídia, armazenamento dos arquivos **como bytes no PostgreSQL** e cópia do backup criptografado para um bucket privado na nuvem (Cloudflare R2 / Backblaze B2), com PWA mobile-first em React + Vite.
 
 ---
 
 ## 🏗️ Arquitetura
 
-- **Backend**: Node.js + Express + TypeScript, Prisma ORM, PostgreSQL, Redis + BullMQ.
+- **Backend**: Node.js + Express + TypeScript, Prisma ORM, PostgreSQL, Redis (cache/rate limit opcional).
 - **Frontend**: React + Vite + Tailwind CSS + PWA (Mobile-first), consumindo exclusivamente a API REST.
-- **Armazenamento**: MinIO local S3-compatível com URLs assinadas temporárias (15 min).
-- **Processamento**: Conversão automática para WebP (máx. 1280px) em fila BullMQ.
-- **Backup & Nuvem**: Cópia diária encriptada com AES-256 e sincronização rclone para R2/B2.
+- **Arquivos da vitrine** (fotos, vídeos e logo): gravados como **bytes no PostgreSQL** (tabelas `midia_arquivo_partes` e `arquivos_igreja`) e servidos pela API em streaming (com `Range` para vídeo). Nenhum base64 no JSON.
+- **Backup**: dump real do banco, criptografado com **AES-256-CBC + PBKDF2** (formato compatível com `openssl enc`) e copiado para um bucket S3-compatível (R2/B2), que sobrevive à troca do container.
+- **Agendamento**: rotina diária embutida na API (backup + expurgo de fotos vencidas), com execução no boot e a cada 24h.
+
+> **Nota de honestidade:** o `StorageService` (MinIO) e o `QueueManager` (BullMQ) existem no código como camadas de compatibilidade/abstrações, mas **não são o caminho real dos arquivos** hoje: fotos, vídeos e logos vão para o banco e as tarefas rodam no agendador interno da API. O `docker-compose.yml` sobe MinIO/Redis para uso futuro e para o backup em contêiner.
 
 ---
 
@@ -20,8 +22,20 @@ Sistema completo e desacoplado para igrejas com suporte a multi-tenant, gestão 
 
 ### Deploy no Render (`render.yaml`)
 - Serviço `ieq-black`, `healthCheckPath: /api/v1/health`, `FRONTEND_URL=https://ieq-blac.vercel.app`.
-- Segredos (`DATABASE_URL`, `REDIS_URL`, `UPSTASH_REDIS_REST_*`, `BACKUP_ENCRYPTION_KEY`) devem ser definidos no **painel do Render** (`sync: false`); `SETUP_SECRET`, `JWT_SECRET` e `JWT_REFRESH_SECRET` são gerados pelo Render.
+- Segredos (`DATABASE_URL`, `REDIS_URL`, `UPSTASH_REDIS_REST_*`, `BACKUP_ENCRYPTION_KEY`, `CLOUD_S3_*`) devem ser definidos no **painel do Render** (`sync: false`); `SETUP_SECRET`, `JWT_SECRET` e `JWT_REFRESH_SECRET` são gerados pelo Render.
 - **Desenvolvimento local:** o `DATABASE_URL` interno do Render não é acessível fora da rede do Render; para rodar localmente com banco real, use a *connection string externa* do Postgres no painel do Render.
+
+### 🆘 Quando o Postgres do Render fica inacessível
+O plano gratuito do Render expira o Postgres em ~30 dias. Se a API responder **HTTP 503** com `{"error":"BancoIndisponivel"}` (e `GET /api/v1/health` mostrar `"database":"error"`), o banco caiu — **não é bug do código**.
+
+**Como recuperar (painel do Render):**
+1. Criar/recriar o Postgres no painel do Render e copiar a **connection string externa**.
+2. Atualizar `DATABASE_URL` do serviço `ieq-black` com essa string e salvar (dispara redeploy).
+3. Sincronizar o schema (sem apagar dados): `POST /api/v1/setup-db/sync` com o header `x-setup-secret`.
+4. Restaurar os dados do último backup (ver seção "Restaurar um Backup") — o backup copiado para a nuvem é a única cópia que sobreviveu ao container.
+5. Conferir `GET /api/v1/health` → `"database":"ok"`.
+
+**Enquanto o banco está fora do ar:** a vitrine pública e o login respondem **503 com mensagem amigável** e as telas mostram "Tentar novamente" (nenhum dado é perdido; o sistema volta sozinho quando a conexão voltar).
 
 ---
 
@@ -95,9 +109,12 @@ Para inicializar a primeira igreja e criar o pastor administrador:
 ```bash
 docker compose exec backend npx prisma db seed
 ```
-Isso cria a **Igreja Matriz** e o usuário inicial:
-- **E-mail**: `pastor@ieq.org.br`
-- **Senha**: `Pastor@123`
+Isso cria a **Igreja Matriz** (`ieq-cidade-nova`) e os usuários iniciais:
+- **Pastor**: `pastor@ieq.com` / `Pastor@123`
+- **Administrador**: `admin@ieq.com` / `Pastor@123`
+- **Rede**: `rede.jovens@ieq.com` · **Célula**: `celula.jovens1@ieq.com` · **Mídia**: `midia@ieq.com`
+
+> ⚠️ Troque essas senhas no primeiro acesso (o seed é apenas para ambiente novo).
 
 ### Opção 2: Via API REST direta
 Faça uma requisição `POST /api/v1/auth/setup-pastor` enviando:
@@ -110,6 +127,8 @@ Faça uma requisição `POST /api/v1/auth/setup-pastor` enviando:
   "cidade": "Sua Cidade"
 }
 ```
+> Esse endpoint **não existe** nesta versão. Para criar o primeiro administrador (ADM) use
+> `POST /api/v1/admin/bootstrap` (protegido por `x-setup-secret`) ou rode o seed acima.
 
 ---
 
@@ -129,6 +148,26 @@ CLOUD_S3_ACCESS_KEY=<ACCESS_KEY_ID>
 CLOUD_S3_SECRET_KEY=<SECRET_ACCESS_KEY>
 ```
 
+## ☁️ Como Configurar a Nuvem (Cloudflare R2 ou Backblaze B2 Gratuito)
+
+Ambos os provedores oferecem planos gratuitos generosos compatíveis com a API S3 (10 GB no B2 ou 10 GB/mês no R2).
+
+> **No Render isto é obrigatório:** o disco do container é efêmero e o backup some a cada deploy.
+> A API envia o backup criptografado para o bucket por HTTP (assinatura SigV4, sem SDK externo).
+
+### No Cloudflare R2:
+1. Acesse o painel da Cloudflare > **R2 Object Storage**.
+2. Crie um bucket privado (ex: `ieq-backup-nuvem`).
+3. Gere um **API Token** com permissão de Leitura e Escrita.
+4. Adicione ao seu `.env`:
+```env
+CLOUD_S3_ENDPOINT=https://<ACCOUNT_ID>.r2.cloudflarestorage.com
+CLOUD_S3_BUCKET=ieq-backup-nuvem
+CLOUD_S3_ACCESS_KEY=<ACCESS_KEY_ID>
+CLOUD_S3_SECRET_KEY=<SECRET_ACCESS_KEY>
+CLOUD_S3_REGION=auto
+```
+
 ### No Backblaze B2:
 1. Acesse o Backblaze B2 > **Buckets** > **Create a Bucket** (Marque como **Private**).
 2. Vá em **Application Keys** e crie uma chave com acesso ao bucket criado.
@@ -138,34 +177,45 @@ CLOUD_S3_ENDPOINT=https://s3.<regiao>.backblazeb2.com
 CLOUD_S3_BUCKET=ieq-backup-nuvem
 CLOUD_S3_ACCESS_KEY=<keyID>
 CLOUD_S3_SECRET_KEY=<applicationKey>
+CLOUD_S3_REGION=<regiao>
 ```
 
 ---
 
 ## 🛡️ Como Restaurar um Backup
 
-Os backups do PostgreSQL são gerados diariamente e salvos criptografados com **AES-256-CBC**.
+Os backups do PostgreSQL são gerados diariamente (1x ao dia), criptografados com **AES-256-CBC + PBKDF2** e copiados para o bucket da nuvem.
 
 ### 1. Descriptografar e Restaurar o Banco de Dados
-Para restaurar o arquivo `backup-2026-11-06.sql.enc`:
+O arquivo gerado pela API usa o **mesmo formato do OpenSSL** (`Salted__` + PBKDF2), então o comando abaixo funciona direto:
 
 ```bash
-# 1. Descriptografe o arquivo utilizando a chave BACKUP_ENCRYPTION_KEY configurada
+# 1. Descriptografe o arquivo (o nome é backup_ieq_<data-hora>.sql.enc)
 openssl enc -d -aes-256-cbc -pbkdf2 \
-  -in /backups/backup-2026-11-06.sql.enc \
-  -out /backups/backup_restaurado.sql \
+  -in ./backups/backup_ieq_2026-12-09T00-00-00-000Z.sql.enc \
+  -out ./backups/backup_restaurado.sql \
   -k "SUA_BACKUP_ENCRYPTION_KEY_32_CHARS"
 
-# 2. Restaure o dump SQL no container PostgreSQL
-docker compose exec -T postgres psql -U ieq -d ieq < /backups/backup_restaurado.sql
+# 2. Restaure o dump SQL no PostgreSQL
+psql "$DATABASE_URL" < ./backups/backup_restaurado.sql
 ```
 
-### 2. Restaurar os Arquivos e Fotos do MinIO
-Se precisar restaurar arquivos do bucket remoto (R2/B2):
+> Backups antigos (antes de 09/12/2026) usavam a chave derivada com `sha256` e **não** têm o cabeçalho `Salted__`:
+> restaure-os com `openssl enc -d -aes-256-cbc -md sha256 -S <IV_EM_HEX>` ou pelo endpoint interno da API
+> (`BackupService.descriptografar` ainda reconhece o formato legado).
+
+### 2. Baixar o backup que está na nuvem
 ```bash
-# Sincronizar da nuvem diretamente para o volume do MinIO local
-rclone copy remote:ieq-backup-nuvem/fotos /data/ieq-files
+# R2 (rclone)
+rclone copy remote:ieq-backup-nuvem/backups ./backups
+# ou AWS CLI
+aws s3 cp s3://ieq-backup-nuvem/backups/ ./backups --endpoint-url https://<ACCOUNT_ID>.r2.cloudflarestorage.com
 ```
+
+### 3. Onde ficam os arquivos da igreja
+Fotos, vídeos e logos **não** ficam em arquivos soltos: eles são gravados como bytes no PostgreSQL
+(tabelas `midia_arquivo_partes` e `arquivos_igreja`) e voltam junto com o dump do banco.
+Por isso, **restaurar o dump do banco já restaura a vitrine inteira** (fotos, vídeos e logo).
 
 ---
 
@@ -178,15 +228,15 @@ rclone copy remote:ieq-backup-nuvem/fotos /data/ieq-files
 
 ## 🧪 Execução de Testes Automatizados
 
-O backend possui suíte de testes de permissão/RBAC, segurança (segredo de manutenção, ADM, RBAC sem vínculo), autenticação, trava de relatórios, módulo de mídia (upload, vídeo, aprovação), retenção/backup/armazenamento e vitrine pública, sem dependências externas:
+O backend possui suíte de testes de permissão/RBAC, segurança (segredo de manutenção, ADM, RBAC sem vínculo), autenticação, trava de relatórios, módulo de mídia (upload, vídeo, aprovação), retenção/backup/armazenamento, vitrine pública, resiliência com banco fora do ar e backup off-site na nuvem, sem dependências externas:
 
 ```bash
 cd backend
 npm test
 # ou a lista completa:
-node --experimental-strip-types --test tests/permissions.node.mjs tests/auth_usuarios.node.mjs tests/celulas_relatorios.node.mjs tests/midia_aprovacao.node.mjs tests/midia_upload.node.mjs tests/midia_video.node.mjs tests/storage_limpeza.node.mjs tests/vitrine_publica.node.mjs tests/seguranca_regras.node.mjs
+node --experimental-strip-types --test tests/permissions.node.mjs tests/auth_usuarios.node.mjs tests/celulas_relatorios.node.mjs tests/midia_aprovacao.node.mjs tests/midia_upload.node.mjs tests/midia_video.node.mjs tests/storage_limpeza.node.mjs tests/vitrine_publica.node.mjs tests/seguranca_regras.node.mjs tests/resiliencia_banco.node.mjs tests/backup_nuvem.node.mjs
 ```
-**Resultado esperado:** 98 testes passando, 45 suites, 0 falhas.
+**Resultado esperado:** 115 testes passando, 53 suites, 0 falhas.
 
 ### Upload de mídia para a vitrine
 - O app envia o arquivo no campo **`arquivo`** e a API usa **`arquivos`**: o back aceita **os dois** nomes (`backend/src/utils/upload.ts`), evitando o erro *"Unexpected file field"*.
@@ -222,7 +272,8 @@ node --experimental-strip-types --test tests/permissions.node.mjs tests/auth_usu
 
 - **Prazo de retenção das fotos de relatórios**: configurável pelo Pastor (1–365 dias, padrão 60). Endpoints: `GET /configuracoes/retencao` e `PATCH /configuracoes/retencao` (`{ "prazoRetencaoFotosDias": <n> }`, perfis `PASTOR`/`ADM`). O job de limpeza usa esse prazo; o relatório permanece intacto.
 - **Métricas de armazenamento**: espaço utilizado calculado a partir dos dados reais no banco (`midia_arquivo_partes`, `arquivos_igreja` e fotos de relatórios).
-- **Backup**: rotina diária gera dump real do banco (via `pg_dump` quando disponível; caso contrário, exportação JSON das tabelas, sem bytes binários das partes de arquivo), criptografa com **AES-256-CBC** e grava em disco (`BACKUP_DIR` ou `./backups`), com retenção configurável.
+- **Backup**: rotina diária (1x ao dia) gera dump real do banco (via `pg_dump` quando disponível; caso contrário, exportação JSON das tabelas, sem bytes binários das partes de arquivo), criptografa com **AES-256-CBC + PBKDF2** (formato OpenSSL), grava em disco (`BACKUP_DIR` ou `./backups`), **envia uma cópia para o bucket S3 (R2/B2)** e aplica a retenção no disco (arquivos `.enc` antigos são apagados).
+- **Painel de Segurança (Pastor/Admin)**: aba "Segurança" com o último backup, há quantas horas, situação da cópia na nuvem e a saúde do sistema (API e banco de dados). Endpoints: `GET /configuracoes/backup/status` (PASTOR/ADM) e `GET /health` (público).
 
 ## 🔗 Vitrine Pública (link compartilhável sem login)
 
@@ -232,7 +283,7 @@ Cada igreja pode divulgar seus avisos, banners, vídeos e a agenda de eventos po
 https://<dominio>/vitrine/ieq-cidade-nova
 ```
 
-- **Onde encontrar o link:** aba **Visual** (Estúdio de Personalização) para a equipe de Mídia e aba **Aprovações** para o Pastor — com botão "Copiar" e "Abrir".
+- **Onde encontrar o link:** aba **Visual** (Estúdio de Personalização) da equipe de Mídia — com botão "Copiar" e "Abrir". O endereço segue o formato `/vitrine/<slug>` (ex.: `/vitrine/ieq-cidade-nova`).
 - **Identificador (slug):** é o mesmo usado no login (ex.: `ieq-cidade-nova`). O sistema aceita variações de escrita (`IEQ Cidade Nova`, `ieq_cidade_nova`).
 - **API pública:** `GET /api/v1/publico/vitrine/:slug` (sem autenticação), com cache de 60 segundos.
 - **Segurança:** só conteúdo com status **PUBLICADO** aparece. Conteúdo pendente, rascunho ou devolvido nunca é exposto, e **nenhum** dado de células, membros, visitantes ou relatórios é exposto — a regra de isolamento do perfil MIDIA continua valendo.

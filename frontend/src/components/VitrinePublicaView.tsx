@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { CalendarDays, Clock, MapPin, Megaphone, Newspaper, X, LogIn, Loader2, Church } from 'lucide-react';
+import { CalendarDays, Clock, MapPin, Megaphone, Newspaper, X, LogIn, Loader2, Church, RotateCcw } from 'lucide-react';
 import { ApiClient, fotoUtilizavel, urlMidia } from '../api/client';
 import { SkeletonGrid } from './Skeleton';
 import { useListaIncremental } from '../hooks/useListaIncremental';
@@ -49,6 +49,8 @@ export const VitrinePublicaView: React.FC<VitrinePublicaProps> = ({ slug }) => {
   const [nomeIgreja, setNomeIgreja] = useState('');
   const [carregando, setCarregando] = useState(true);
   const [erro, setErro] = useState<string | null>(null);
+  const [indisponivel, setIndisponivel] = useState(false);
+  const [tentativa, setTentativa] = useState(0);
   const [ampliado, setAmpliado] = useState<MidiaPublicada | null>(null);
 
   const listaEventos = useListaIncremental(eventos, 12);
@@ -59,6 +61,7 @@ export const VitrinePublicaView: React.FC<VitrinePublicaProps> = ({ slug }) => {
     const carregar = async () => {
       setCarregando(true);
       setErro(null);
+      setIndisponivel(false);
       try {
         const res: any = await ApiClient.get(`/publico/vitrine/${encodeURIComponent(slug)}`);
         if (cancelado) return;
@@ -68,9 +71,16 @@ export const VitrinePublicaView: React.FC<VitrinePublicaProps> = ({ slug }) => {
         setEventos(res?.eventos || []);
       } catch (err: any) {
         if (!cancelado) {
-          setErro(err?.response?.status === 404
-            ? 'Igreja não encontrada. Confira o link ou o identificador da igreja.'
-            : 'Não foi possível carregar a vitrine da igreja agora.');
+          const status = err?.response?.status;
+          // 503 = banco de dados inacessível: falha temporária, vale tentar de novo
+          if (status === 503 || err?.response?.data?.error === 'BancoIndisponivel') {
+            setIndisponivel(true);
+            setErro('A vitrine está temporariamente indisponível. Estamos restaurando a conexão — tente novamente em alguns minutos.');
+          } else {
+            setErro(status === 404
+              ? 'Igreja não encontrada. Confira o link ou o identificador da igreja.'
+              : 'Não foi possível carregar a vitrine da igreja agora.');
+          }
         }
       } finally {
         if (!cancelado) setCarregando(false);
@@ -78,7 +88,7 @@ export const VitrinePublicaView: React.FC<VitrinePublicaProps> = ({ slug }) => {
     };
     carregar();
     return () => { cancelado = true; };
-  }, [slug]);
+  }, [slug, tentativa]);
 
   const corPrimaria = visual.corPrimaria || '#2563eb';
   const corSecundaria = visual.corSecundaria || '#f59e0b';
@@ -145,7 +155,18 @@ export const VitrinePublicaView: React.FC<VitrinePublicaProps> = ({ slug }) => {
           <div className="card card-pad text-center py-10">
             <Church size={26} className="mx-auto mb-2 text-slate-600" />
             <p className="text-slate-300 text-sm">{erro}</p>
-            <a href="/" className="btn btn-sm mt-4 inline-block">Ir para o login</a>
+            <div className="mt-4 flex items-center justify-center gap-2">
+              {indisponivel && (
+                <button
+                  onClick={() => setTentativa((t) => t + 1)}
+                  className="btn btn-sm inline-flex items-center gap-1.5"
+                >
+                  <RotateCcw size={14} />
+                  Tentar novamente
+                </button>
+              )}
+              <a href="/" className="btn-ghost btn-sm inline-block">Ir para o login</a>
+            </div>
           </div>
         )}
 

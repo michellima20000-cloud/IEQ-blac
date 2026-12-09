@@ -293,7 +293,30 @@ export const AdminView: React.FC = () => {
           <div className="card-soft p-4 space-y-2">
             <div className="text-sm font-semibold text-white flex items-center gap-2"><HardDrive size={15} /> Armazenamento & Backup (Automático 1x ao dia)</div>
             <div className="text-xs text-slate-300">Uso: <b>{resumo.armazenamento?.espacoUsadoFormatado || '—'}</b></div>
-            <div className="text-xs text-slate-300">Backup: <b>{resumo.segurancaBackup?.status || 'desconhecido'}</b> {resumo.segurancaBackup?.ultimoBackupEm ? `• último: ${new Date(resumo.segurancaBackup.ultimoBackupEm).toLocaleString('pt-BR')}` : ''}</div>
+            <div className="text-xs text-slate-300">
+              Backup:{' '}
+              <b className={
+                resumo.segurancaBackup?.status === 'SAUDAVEL' ? 'text-emerald-400'
+                  : resumo.segurancaBackup?.status === 'ATENCAO' ? 'text-amber-400'
+                    : 'text-red-400'
+              }>
+                {resumo.segurancaBackup?.status || 'desconhecido'}
+              </b>{' '}
+              {resumo.segurancaBackup?.ultimoBackupEm
+                ? `• último: ${new Date(resumo.segurancaBackup.ultimoBackupEm).toLocaleString('pt-BR')}`
+                : '• nenhum backup localizado'}
+            </div>
+            <div className="text-xs text-slate-300">
+              Cópia na nuvem:{' '}
+              <b className={resumo.segurancaBackup?.copiaNuvem?.status === 'ENVIADO' ? 'text-emerald-400' : 'text-amber-400'}>
+                {resumo.segurancaBackup?.copiaNuvem?.status === 'ENVIADO'
+                  ? 'enviada'
+                  : resumo.segurancaBackup?.nuvemConfigurada
+                    ? 'não enviada'
+                    : 'não configurada'}
+              </b>
+              {resumo.segurancaBackup?.copiaNuvem?.bucket ? ` • bucket: ${resumo.segurancaBackup.copiaNuvem.bucket}` : ''}
+            </div>
             {resumo.segurancaBackup?.mensagem && <div className="text-xs text-slate-400">{resumo.segurancaBackup.mensagem}</div>}
           </div>
 

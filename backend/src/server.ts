@@ -279,9 +279,10 @@ if (process.env.NODE_ENV !== 'test') {
     // então cada restart precisa registrar um backup novo) e depois a cada 24h.
     // Sem isso o painel do pastor exibe o alerta "Nenhum backup do sistema
     // foi localizado nas últimas 48 horas".
-    // Em produção o backup automático fica DESLIGADO por padrão: o dump do
-    // banco consome CPU/memória e derrubava a instância gratuita do Render.
-    // Habilite com BACKUP_AUTOMATICO=true.
+    // O backup automático é LIGADO por padrão (desligue com BACKUP_AUTOMATICO=false).
+    // O dump é gerado por streaming em disco (sem estourar a memória de 512 MB
+    // da instância gratuita) e copiado para o bucket externo (R2/B2), que
+    // sobrevive ao redeploy — o disco do Render é efêmero.
     if (process.env.BACKUP_AUTOMATICO !== 'false') {
       (async () => {
         try {
@@ -311,7 +312,6 @@ if (process.env.NODE_ENV !== 'test') {
     } else {
       console.log('[boot] Backup automático desativado (defina BACKUP_AUTOMATICO=true para habilitar).');
     }
-
     // Monitor de memória: ajuda a identificar vazamentos/OOM no Render.
     const monitorMemoria = setInterval(() => {
       const uso = process.memoryUsage();

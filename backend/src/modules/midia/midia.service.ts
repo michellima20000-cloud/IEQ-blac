@@ -242,11 +242,16 @@ export class MidiaService {
   }
 
   /**
-   * Lista de conteúdos pendentes aguardando aprovação (Exclusivo do Pastor)
+   * Lista de conteúdos pendentes aguardando aprovação (Pastor e ADM).
+   *
+   * REGRA: o ADM (dono do sistema) pode aprovar/devolver no contexto da igreja
+   * selecionada (header x-igreja-id), SEMPRE isolado por igreja_id.
+   * Antes o serviço aceitava só PASTOR e a aba "Gerenciar igreja" do ADM
+   * quebrava com 403 (o painel do Pastor carregava tudo em um Promise.all).
    */
   static async listarPendentes(usuario: UsuarioAutenticado) {
-    if (usuario.perfil !== 'PASTOR') {
-      throw new PermissaoError('Apenas o Pastor pode visualizar e gerenciar conteúdos pendentes de aprovação.');
+    if (usuario.perfil !== 'PASTOR' && usuario.perfil !== 'ADM') {
+      throw new PermissaoError('Apenas o Pastor e o Administrador podem visualizar conteúdos pendentes de aprovação.');
     }
 
     return prisma.conteudoMidia.findMany({
@@ -265,11 +270,11 @@ export class MidiaService {
   }
 
   /**
-   * Aprovação de conteúdo (Exclusivo do Pastor)
+   * Aprovação de conteúdo (Pastor e ADM no contexto da igreja)
    */
   static async aprovar(usuario: UsuarioAutenticado, id: string) {
-    if (usuario.perfil !== 'PASTOR') {
-      throw new PermissaoError('Apenas o Pastor possui permissão para aprovar publicações.');
+    if (usuario.perfil !== 'PASTOR' && usuario.perfil !== 'ADM') {
+      throw new PermissaoError('Apenas o Pastor e o Administrador possuem permissão para aprovar publicações.');
     }
 
     const conteudo = await prisma.conteudoMidia.findFirst({
@@ -291,11 +296,11 @@ export class MidiaService {
   }
 
   /**
-   * Devolução de conteúdo com comentário para correção (Exclusivo do Pastor)
+   * Devolução de conteúdo com comentário para correção (Pastor e ADM no contexto da igreja)
    */
   static async devolver(usuario: UsuarioAutenticado, id: string, dados: DevolverMidiaInput) {
-    if (usuario.perfil !== 'PASTOR') {
-      throw new PermissaoError('Apenas o Pastor possui permissão para devolver publicações.');
+    if (usuario.perfil !== 'PASTOR' && usuario.perfil !== 'ADM') {
+      throw new PermissaoError('Apenas o Pastor e o Administrador possuem permissão para devolver publicações.');
     }
 
     const conteudo = await prisma.conteudoMidia.findFirst({

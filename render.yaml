@@ -42,3 +42,16 @@ services:
         value: "true"
       - key: BACKUP_ENCRYPTION_KEY
         sync: false
+      # Cópia off-site do backup (Cloudflare R2 ou Backblaze B2).
+      # O disco do Render é EFÊMERO: sem estas variáveis o backup some
+      # no próximo deploy. Configure no painel do Render (sync: false).
+      - key: CLOUD_S3_ENDPOINT
+        sync: false
+      - key: CLOUD_S3_BUCKET
+        sync: false
+      - key: CLOUD_S3_ACCESS_KEY
+        sync: false
+      - key: CLOUD_S3_SECRET_KEY
+        sync: false
+      - key: CLOUD_S3_REGION
+        sync: false

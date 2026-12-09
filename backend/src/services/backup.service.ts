@@ -2,6 +2,15 @@ import crypto from 'node:crypto';
 import { existsSync, mkdirSync, writeFileSync, unlinkSync, statSync, readdirSync, createReadStream, createWriteStream } from 'node:fs';
 import { join } from 'node:path';
 import { STORAGE_CONFIG } from '../config/storage.ts';
+import { CloudSyncService } from './cloudSync.service.ts';
+
+export interface SincronizacaoNuvem {
+  status: 'ENVIADO' | 'FALHA' | 'NAO_CONFIGURADO' | 'PENDENTE';
+  chave?: string;
+  bucket?: string;
+  mensagem?: string;
+  dataEnvio?: string;
+}
 
 export interface BackupRegistro {
   id: string;
@@ -10,6 +19,8 @@ export interface BackupRegistro {
   tamanhoBytes: number;
   criptografado: boolean;
   status: 'SUCESSO' | 'FALHA';
+  /** Cópia do backup fora do servidor (R2/B2). */
+  syncNuvem?: SincronizacaoNuvem;
 }
 
 // Horas de retenção antes de alertar o pastor (configurável via ambiente)
@@ -38,30 +49,66 @@ const TABELAS_BACKUP: Array<{ model: string; tabela: string }> = [
   { model: 'logAuditoria', tabela: 'logs_auditoria' }
 ];
 
+/**
+ * Cabeçalho do formato "Salted__" do OpenSSL.
+ * Backups novos usam PBKDF2-HMAC-SHA256 (10.000 iterações) + AES-256-CBC,
+ * exatamente como `openssl enc -aes-256-cbc -pbkdf2`, para que o comando de
+ * restauração documentado no README funcione de verdade.
+ */
+const OPENSSL_SALT_PREFIX = 'Salted__';
+const PBKDF2_ITERACOES = 10000;
+const PBKDF2_TAMANHO_CHAVE = 32;
+
+/**
+ * Derivação da chave no formato OpenSSL (`-pbkdf2`): PBKDF2-HMAC-SHA256.
+ */
+function derivarChaveOpenSsl(chaveSegredo: string, salt: Buffer): Buffer {
+  return crypto.pbkdf2Sync(chaveSegredo, salt, PBKDF2_ITERACOES, PBKDF2_TAMANHO_CHAVE, 'sha256');
+}
+
 export class BackupService {
   /**
-   * Criptografa dados com AES-256-CBC
+   * Criptografa dados com AES-256-CBC no formato compatível com o OpenSSL.
+   *
+   * Formato do arquivo:
+   *   "Salted__" (8) + salt (8) + IV (16) + ciphertext
+   * Restauração:
+   *   openssl enc -d -aes-256-cbc -pbkdf2 -in backup.enc -out backup.sql -k "<BACKUP_ENCRYPTION_KEY>"
    */
   static criptografar(dadosBuffer: Buffer, chaveSegredo: string = STORAGE_CONFIG.backup.encryptionKey): Buffer {
-    // Garante chave de 32 bytes via sha256
-    const key = crypto.createHash('sha256').update(chaveSegredo).digest();
+    const salt = crypto.randomBytes(8);
+    const chave = derivarChaveOpenSsl(chaveSegredo, salt);
     const iv = crypto.randomBytes(16);
 
-    const cipher = crypto.createCipheriv('aes-256-cbc', key, iv);
+    const cipher = crypto.createCipheriv('aes-256-cbc', chave, iv);
     const encrypted = Buffer.concat([cipher.update(dadosBuffer), cipher.final()]);
 
-    // Retorna IV (16 bytes) concatenado com o texto cifrado
-    return Buffer.concat([iv, encrypted]);
+    // Retorna cabeçalho + salt + IV + texto cifrado
+    return Buffer.concat([Buffer.from(OPENSSL_SALT_PREFIX, 'ascii'), salt, iv, encrypted]);
   }
 
   /**
-   * Descriptografa dados com AES-256-CBC
+   * Descriptografa dados com AES-256-CBC.
+   * Aceita o formato novo (OpenSSL/PBKDF2) e o formato legado (sha256 da chave),
+   * para que os backups já existentes continuem being restauráveis.
    */
   static descriptografar(dadosCifrados: Buffer, chaveSegredo: string = STORAGE_CONFIG.backup.encryptionKey): Buffer {
+    const cabecalhoOpenSsl =
+      dadosCifrados.length > 32 && dadosCifrados.subarray(0, 8).toString('ascii') === OPENSSL_SALT_PREFIX;
+
+    if (cabecalhoOpenSsl) {
+      const salt = dadosCifrados.subarray(8, 16);
+      const iv = dadosCifrados.subarray(16, 32);
+      const ciphertext = dadosCifrados.subarray(32);
+      const chave = derivarChaveOpenSsl(chaveSegredo, salt);
+      const decipher = crypto.createDecipheriv('aes-256-cbc', chave, iv);
+      return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    }
+
+    // Formato legado: chave = sha256(senha), IV nos 16 primeiros bytes
     const key = crypto.createHash('sha256').update(chaveSegredo).digest();
     const iv = dadosCifrados.subarray(0, 16);
     const ciphertext = dadosCifrados.subarray(16);
-
     const decipher = crypto.createDecipheriv('aes-256-cbc', key, iv);
     return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
   }
@@ -188,17 +235,25 @@ export class BackupService {
     }
   }
 
-  /** Criptografa um arquivo em streaming (chunk a chunk), sem estourar memória. */
+  /**
+   * Criptografa um arquivo em streaming (chunk a chunk), sem estourar memória.
+   * Usa o mesmo formato do OpenSSL ("Salted__" + salt + IV + ciphertext).
+   */
   private static async criptografarArquivo(origem: string, destino: string): Promise<void> {
-    const key = crypto.createHash('sha256').update(STORAGE_CONFIG.backup.encryptionKey).digest();
+    const salt = crypto.randomBytes(8);
+    const chave = derivarChaveOpenSsl(STORAGE_CONFIG.backup.encryptionKey, salt);
     const iv = crypto.randomBytes(16);
 
     await new Promise<void>((resolve, reject) => {
       const entrada = createReadStream(origem);
       const saida = createWriteStream(destino);
-      const cipher = crypto.createCipheriv('aes-256-cbc', key, iv);
+      const cipher = crypto.createCipheriv('aes-256-cbc', chave, iv);
 
+      // Cabeçalho: "Salted__" + salt + IV
+      saida.write(Buffer.from(OPENSSL_SALT_PREFIX, 'ascii'));
+      saida.write(salt);
       saida.write(iv);
+
       entrada.on('error', reject);
       saida.on('error', reject);
       cipher.on('error', reject);
@@ -247,13 +302,39 @@ export class BackupService {
 
     const tamanhoBytes = this.tamanhoArquivo(caminhoFinal);
 
+    // CÓPIA OFF-SITE: o disco do Render é efêmero (some a cada deploy).
+    // O arquivo criptografado é enviado para o bucket privado (R2/B2).
+    let syncNuvem: SincronizacaoNuvem = { status: 'PENDENTE' };
+    if (tamanhoBytes > 0) {
+      try {
+        const chave = `backups/${nomeArquivo}.${extensao}.enc`;
+        const resultado = await CloudSyncService.enviarArquivo(caminhoFinal, chave);
+        syncNuvem = {
+          status: resultado.status,
+          chave: resultado.chave,
+          bucket: resultado.bucket,
+          mensagem: resultado.mensagem,
+          dataEnvio: new Date().toISOString()
+        };
+        if (resultado.sucesso) {
+          console.log(`[backup] Cópia na nuvem concluída: ${resultado.chave}`);
+        } else if (resultado.status === 'FALHA') {
+          console.warn(`[backup] Falha ao copiar para a nuvem: ${resultado.mensagem}`);
+        }
+      } catch (erro: any) {
+        syncNuvem = { status: 'FALHA', mensagem: erro?.message || String(erro) };
+        console.warn('[backup] Falha ao copiar para a nuvem:', erro?.message || erro);
+      }
+    }
+
     const novoBackup: BackupRegistro = {
       id: `bkp-${Date.now()}`,
       nomeArquivo: `${nomeArquivo}.${extensao}.enc`,
       dataCriacao,
       tamanhoBytes,
       criptografado: true,
-      status: tamanhoBytes > 0 ? 'SUCESSO' : 'FALHA'
+      status: tamanhoBytes > 0 ? 'SUCESSO' : 'FALHA',
+      syncNuvem
     };
 
     historicoBackups.push(novoBackup);
@@ -261,6 +342,10 @@ export class BackupService {
     // Retenção: Mantém apenas os últimos N dias (configurável)
     const limiteRetencao = new Date(Date.now() - STORAGE_CONFIG.backup.retencaoDias * 24 * 60 * 60 * 1000);
     historicoBackups = historicoBackups.filter((b) => b.dataCriacao >= limiteRetencao);
+
+    // Retenção REAL no disco: os arquivos .enc antigos são apagados.
+    // Antes isso só filtrava o histórico em memória e o disco crescia sem limite.
+    this.aplicarRetencaoDisco(pastaBackup, limiteRetencao);
 
     // Registra auditoria persistente no PostgreSQL (sobrevive a restarts do container)
     try {
@@ -275,7 +360,8 @@ export class BackupService {
             detalhesJson: JSON.stringify({
               nomeArquivo: novoBackup.nomeArquivo,
               tamanhoBytes: novoBackup.tamanhoBytes,
-              status: novoBackup.status
+              status: novoBackup.status,
+              syncNuvem: novoBackup.syncNuvem
             }),
             createdAt: dataCriacao
           }
@@ -286,6 +372,36 @@ export class BackupService {
     }
 
     return novoBackup;
+  }
+
+  /**
+   * Apaga do disco os backups (.enc) que passaram do prazo de retenção.
+   * Sem isso o disco do servidor acumulava dumps para sempre.
+   */
+  private static aplicarRetencaoDisco(pastaBackup: string, limiteRetencao: Date): number {
+    let removidos = 0;
+    try {
+      if (!existsSync(pastaBackup)) return 0;
+      for (const arquivo of readdirSync(pastaBackup)) {
+        if (!arquivo.endsWith('.enc')) continue;
+        const caminho = join(pastaBackup, arquivo);
+        try {
+          const stats = statSync(caminho);
+          if (stats.mtime < limiteRetencao) {
+            unlinkSync(caminho);
+            removidos++;
+          }
+        } catch {
+          // arquivo removido entre listagem e exclusão: ignora
+        }
+      }
+    } catch (erro: any) {
+      console.warn(`[backup] Falha ao aplicar retenção no disco: ${erro?.message}`);
+    }
+    if (removidos > 0) {
+      console.log(`[backup] Retenção no disco: ${removidos} backup(s) antigo(s) removido(s).`);
+    }
+    return removidos;
   }
 
   /**
@@ -344,7 +460,8 @@ export class BackupService {
             dataCriacao: ultimoLog.createdAt,
             tamanhoBytes: Number(detalhes.tamanhoBytes) || 1024,
             criptografado: true,
-            status: (detalhes.status as any) || 'SUCESSO'
+            status: (detalhes.status as any) || 'SUCESSO',
+            syncNuvem: detalhes.syncNuvem || undefined
           });
         }
       }
@@ -356,13 +473,24 @@ export class BackupService {
   /**
    * Verifica o status de saúde do backup para o Painel do Pastor.
    * Alerta se o último backup tiver mais de TEMPO_ALERTA_HORAS (padrão: 48h).
+   *
+   * Campos usados pelo painel (Pastor e Admin):
+   * - status: SAUDAVEL | ATENCAO | CRITICO
+   * - mensagem: aviso legível (é o campo exibido no painel)
+   * - ultimoBackupEm: data do último backup em ISO
+   * - nuvemConfigurada / copiaNuvem: situação da cópia fora do servidor
    */
   static verificarStatusBackupParaPastor(): {
+    status: 'SAUDAVEL' | 'ATENCAO' | 'CRITICO';
     alertaBackupPendente: boolean;
     mensagemAlerta: string | null;
+    mensagem: string | null;
     ultimoBackup: BackupRegistro | null;
+    ultimoBackupEm: string | null;
     horasDesdeUltimoBackup: number;
     totalBackupsRetidos: number;
+    nuvemConfigurada: boolean;
+    copiaNuvem: SincronizacaoNuvem | null;
   } {
     if (historicoBackups.length === 0) {
       this.carregarHistoricoDoDisco();
@@ -373,14 +501,20 @@ export class BackupService {
     );
 
     const ultimoBackup = backupsOrdenados[0] || null;
+    const nuvemConfigurada = CloudSyncService.configurado();
 
     if (!ultimoBackup) {
       return {
+        status: 'CRITICO',
         alertaBackupPendente: true,
         mensagemAlerta: `ATENÇÃO: Nenhum backup do sistema foi localizado nas últimas ${TEMPO_ALERTA_HORAS} horas.`,
+        mensagem: `Nenhum backup localizado nas últimas ${TEMPO_ALERTA_HORAS} horas.`,
         ultimoBackup: null,
+        ultimoBackupEm: null,
         horasDesdeUltimoBackup: 999,
-        totalBackupsRetidos: 0
+        totalBackupsRetidos: 0,
+        nuvemConfigurada,
+        copiaNuvem: null
       };
     }
 
@@ -393,12 +527,45 @@ export class BackupService {
       ? `ALERTA DE SEGURANÇA: O último backup tem mais de ${TEMPO_ALERTA_HORAS}h (${horasDesdeUltimoBackup}h atrás). Verifique a rotina de replicação.`
       : null;
 
+    // A cópia na nuvem é a que sobrevive ao redeploy (o disco do Render é efêmero).
+    const copiaNuvem = ultimoBackup.syncNuvem || null;
+    const nuvemEmFalha =
+      nuvemConfigurada &&
+      (!copiaNuvem || copiaNuvem.status === 'FALHA' || copiaNuvem.status === 'PENDENTE');
+    const nuvemNaoConfigurada = !nuvemConfigurada;
+
+    let status: 'SAUDAVEL' | 'ATENCAO' | 'CRITICO' = 'SAUDAVEL';
+    if (ultimoBackup.status === 'FALHA') {
+      status = 'CRITICO';
+    } else if (alertaBackupPendente || nuvemEmFalha) {
+      status = 'ATENCAO';
+    }
+
+    const partes: string[] = [];
+    if (mensagemAlerta) partes.push(mensagemAlerta);
+    if (nuvemEmFalha) {
+      partes.push(
+        'O último backup ainda NÃO foi copiado para a nuvem (bucket externo). Um redeploy pode apagar o arquivo do servidor.'
+      );
+    } else if (nuvemNaoConfigurada) {
+      partes.push(
+        'Cópia para a nuvem não configurada: o backup fica apenas no disco do servidor (efêmero no Render).'
+      );
+    } else if (copiaNuvem?.status === 'ENVIADO') {
+      partes.push(`Backup copiado para a nuvem (${copiaNuvem.bucket || 'bucket'}).`);
+    }
+
     return {
+      status,
       alertaBackupPendente,
       mensagemAlerta,
+      mensagem: partes.length > 0 ? partes.join(' ') : 'Backup regular e replicado para a nuvem.',
       ultimoBackup,
+      ultimoBackupEm: ultimoBackup.dataCriacao.toISOString(),
       horasDesdeUltimoBackup,
-      totalBackupsRetidos: historicoBackups.length
+      totalBackupsRetidos: historicoBackups.length,
+      nuvemConfigurada,
+      copiaNuvem
     };
   }
 

@@ -231,6 +231,10 @@
     @apply p-3.5 bg-emerald-500/10 border border-emerald-500/25 rounded-xl text-emerald-300 text-sm flex items-center justify-between gap-3;
     animation: fadeUp .35s cubic-bezier(.4,0,.2,1) both;
   }
+  .alert-warning {
+    @apply p-3.5 bg-amber-500/10 border border-amber-500/25 rounded-xl text-amber-200 text-sm flex items-center justify-between gap-3;
+    animation: fadeUp .35s cubic-bezier(.4,0,.2,1) both;
+  }
   .empty-state {
     @apply card p-10 text-center text-sm text-slate-500;
   }

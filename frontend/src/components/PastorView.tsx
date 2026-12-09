@@ -3,7 +3,7 @@ import {
   LayoutDashboard, ClipboardList, Bell, Users, Settings, X, ShieldAlert,
   Network, UserCheck, UserPlus, Activity, FileText, ArrowRight, Check,
   Undo2, Pencil, Trash2, RotateCcw, MapPin, Globe, HardDrive, Trash,
-  Calendar, Search, Copy, ExternalLink
+  Calendar, Search
 } from 'lucide-react';
 import { ApiClient, fotoUtilizavel } from '../api/client';
 import { useAuth } from '../context/AuthContext';
@@ -16,6 +16,7 @@ const subAbas = [
   { id: 'aprovacoes', label: 'Aprovações', Icon: Bell },
   { id: 'usuarios', label: 'Usuários', Icon: Users },
   { id: 'configuracoes', label: 'Retenção', Icon: Settings },
+  { id: 'seguranca', label: 'Segurança', Icon: ShieldAlert },
 ] as const;
 
 const statsDashboard = [
@@ -26,7 +27,7 @@ const statsDashboard = [
 ] as const;
 
 export const PastorView: React.FC = () => {
-  const [subAba, setSubAba] = useState<'dashboard' | 'relatorios' | 'aprovacoes' | 'usuarios' | 'configuracoes'>('dashboard');
+  const [subAba, setSubAba] = useState<'dashboard' | 'relatorios' | 'aprovacoes' | 'usuarios' | 'configuracoes' | 'seguranca'>('dashboard');
 
   // Dashboard & Métricas
   const [dashboard, setDashboard] = useState<any | null>(null);
@@ -114,6 +115,10 @@ const usuariosFiltrados = usuarios.filter((u) => {
   const [prazoRetencao, setPrazoRetencao] = useState(60);
   const [salvandoRetencao, setSalvandoRetencao] = useState(false);
 
+  // Segurança: saúde do sistema (banco de dados) e status do backup
+  const [statusBackup, setStatusBackup] = useState<any | null>(null);
+  const [saudeSistema, setSaudeSistema] = useState<any | null>(null);
+
   // Fotos dos relatórios: carregadas sob demanda (a API não manda a imagem
   // embutida em base64 junto com a lista, senão o painel virava megabytes)
   const [fotos, setFotos] = useState<Record<string, string | null>>({});
@@ -149,12 +154,14 @@ const usuariosFiltrados = usuarios.filter((u) => {
   const carregarDadosPastor = async () => {
     setCarregando(true);
     try {
-      const [resDash, resPendentes, resUsers, resRedes, resRetencao] = await Promise.all([
+      const [resDash, resPendentes, resUsers, resRedes, resRetencao, resBackup, resSaude] = await Promise.all([
         ApiClient.get('/dashboard/pastor'),
         ApiClient.get('/midia/pendentes'),
         ApiClient.get('/usuarios'),
         ApiClient.get('/redes').catch(() => ({ redes: [] })),
-        ApiClient.get('/configuracoes/retencao').catch(() => null)
+        ApiClient.get('/configuracoes/retencao').catch(() => null),
+        ApiClient.get('/configuracoes/backup/status').catch(() => null),
+        ApiClient.get('/health').catch(() => null)
       ]);
       setDashboard(resDash);
       setPendentes(resPendentes.pendentes || []);
@@ -163,6 +170,8 @@ const usuariosFiltrados = usuarios.filter((u) => {
       if (resRetencao?.prazoRetencaoFotosDias) {
         setPrazoRetencao(resRetencao.prazoRetencaoFotosDias);
       }
+      setStatusBackup(resBackup || null);
+      setSaudeSistema(resSaude || null);
     } catch (err: any) {
       setMensagemErro(err?.message || 'Não foi possível carregar o painel do Pastor.');
     } finally {
@@ -1104,6 +1113,117 @@ const usuariosFiltrados = usuarios.filter((u) => {
                 {dashboard?.armazenamento?.espacoALiberarFormatado || '0 MB'}
               </span>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* SUB-ABA: SEGURANÇA (backup, nuvem e saúde do sistema) */}
+      {subAba === 'seguranca' && (
+        <div className="space-y-4">
+          <div className="card card-pad space-y-4">
+            <div>
+              <h3 className="section-title flex items-center gap-2 mb-1">
+                <span className="w-7 h-7 rounded-lg bg-blue-500/10 text-blue-400 flex items-center justify-center">
+                  <HardDrive size={15} />
+                </span>
+                Backup do Sistema (automático 1x ao dia)
+              </h3>
+              <p className="section-sub mt-1">
+                O backup é gerado automaticamente, criptografado (AES-256) e copiado para o bucket externo
+                (Cloudflare R2 ou Backblaze B2), que sobrevive à troca do servidor.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="stat">
+                <span className="stat-label">Último backup</span>
+                <span className="stat-value text-sm">
+                  {statusBackup?.ultimoBackupEm
+                    ? new Date(statusBackup.ultimoBackupEm).toLocaleString('pt-BR')
+                    : 'nenhum'}
+                </span>
+              </div>
+              <div className="stat">
+                <span className="stat-label">Horas desde o backup</span>
+                <span className="stat-value text-sm">
+                  {statusBackup?.horasDesdeUltimoBackup !== undefined
+                    ? `${statusBackup.horasDesdeUltimoBackup}h`
+                    : '—'}
+                </span>
+              </div>
+              <div className="stat">
+                <span className="stat-label">Situação</span>
+                <span className={`stat-value text-sm ${
+                  statusBackup?.status === 'SAUDAVEL'
+                    ? 'text-emerald-400'
+                    : statusBackup?.status === 'ATENCAO'
+                      ? 'text-amber-400'
+                      : 'text-red-400'
+                }`}>
+                  {statusBackup?.status || 'desconhecida'}
+                </span>
+              </div>
+            </div>
+
+            {statusBackup?.mensagem && (
+              <div className={`alert-${statusBackup?.status === 'CRITICO' ? 'error' : 'warning'} justify-start`}>
+                <ShieldAlert size={15} className="shrink-0" />
+                <span className="flex-1">{statusBackup.mensagem}</span>
+              </div>
+            )}
+
+            <div className="text-xs text-slate-400">
+              Cópia na nuvem:{' '}
+              <b className={statusBackup?.copiaNuvem?.status === 'ENVIADO' ? 'text-emerald-400' : 'text-amber-400'}>
+                {statusBackup?.copiaNuvem?.status === 'ENVIADO'
+                  ? 'enviada'
+                  : statusBackup?.nuvemConfigurada
+                    ? 'não enviada'
+                    : 'não configurada'}
+              </b>
+              {statusBackup?.copiaNuvem?.bucket ? ` • bucket: ${statusBackup.copiaNuvem.bucket}` : ''}
+              {statusBackup?.copiaNuvem?.dataEnvio
+                ? ` • ${new Date(statusBackup.copiaNuvem.dataEnvio).toLocaleString('pt-BR')}`
+                : ''}
+            </div>
+          </div>
+
+          <div className="card card-pad space-y-3">
+            <h3 className="section-title flex items-center gap-2">
+              <span className="w-7 h-7 rounded-lg bg-blue-500/10 text-blue-400 flex items-center justify-center">
+                <Activity size={15} />
+              </span>
+              Saúde do Sistema
+            </h3>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-sm">
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">API</span>
+                <b className={saudeSistema?.status === 'ok' ? 'text-emerald-400' : 'text-amber-400'}>
+                  {saudeSistema?.status || 'sem resposta'}
+                </b>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">Banco de dados</span>
+                <b className={saudeSistema?.database === 'ok' ? 'text-emerald-400' : 'text-red-400'}>
+                  {saudeSistema?.database || 'desconhecido'}
+                </b>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">Servidor no ar há</span>
+                <b className="text-white">
+                  {saudeSistema?.uptime !== undefined ? `${Math.round(saudeSistema.uptime / 60)} min` : '—'}
+                </b>
+              </div>
+            </div>
+            {saudeSistema?.database && saudeSistema.database !== 'ok' && (
+              <div className="alert-error justify-start">
+                <ShieldAlert size={15} className="shrink-0" />
+                <span className="flex-1">
+                  O banco de dados está inacessível. O sistema entra em modo de espera e volta automaticamente
+                  assim que a conexão voltar (os dados não são perdidos).
+                </span>
+              </div>
+            )}
           </div>
         </div>
       )}
