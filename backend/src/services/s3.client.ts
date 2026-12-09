@@ -1,5 +1,5 @@
 import { createHash, createHmac } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { createReadStream, createWriteStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import { STORAGE_CONFIG } from '../config/storage.ts';
@@ -239,6 +239,70 @@ export async function enviarArquivoS3(
     };
   } catch (erro: any) {
     return { ok: false, mensagem: `Falha de rede ao enviar para a nuvem: ${erro?.message || erro}` };
+  }
+}
+
+/**
+ * Baixa um objeto do bucket para o disco (streaming, sem carregar na memória).
+ * Usado pela restauração de backup: o arquivo criptografado vem do bucket
+ * (R2/B2) e é descriptografado localmente.
+ */
+export async function baixarObjetoS3(
+  chave: string,
+  caminhoDestino: string,
+  credenciais?: CredenciaisS3
+): Promise<ResultadoS3> {
+  const c = credenciais || credenciaisS3DoAmbiente();
+  if (!nuvemS3Configurada(c)) {
+    return { ok: false, mensagem: 'Cópia para a nuvem não configurada (CLOUD_S3_* ausente).' };
+  }
+
+  try {
+    const caminho = `/${codificarRfc3986(c.bucket)}/${codificarCaminho(chave)}`;
+    const hashCorpo = sha256Hex('');
+    const assinatura = assinarRequisicaoS3({
+      metodo: 'GET',
+      caminho,
+      hashCorpo,
+      accessKey: c.accessKey,
+      secretKey: c.secretKey,
+      regiao: c.regiao
+    });
+
+    const resposta = await fetch(`${c.endpoint}${caminho}`, {
+      method: 'GET',
+      headers: {
+        Authorization: assinatura.authorization,
+        'x-amz-date': assinatura.amzDate,
+        'x-amz-content-sha256': hashCorpo
+      }
+    });
+
+    if (!resposta.ok) {
+      const texto = await resposta.text().catch(() => '');
+      return {
+        ok: false,
+        status: resposta.status,
+        mensagem: `Falha ao baixar da nuvem (HTTP ${resposta.status}). ${texto.slice(0, 200)}`.trim()
+      };
+    }
+
+    if (!resposta.body) {
+      return { ok: false, status: resposta.status, mensagem: 'Resposta da nuvem sem corpo.' };
+    }
+
+    const escrita = createWriteStream(caminhoDestino);
+    const leitor = Readable.fromWeb(resposta.body as any);
+    await new Promise<void>((resolve, reject) => {
+      leitor.on('error', reject);
+      escrita.on('error', reject);
+      escrita.on('finish', () => resolve());
+      leitor.pipe(escrita);
+    });
+
+    return { ok: true, status: resposta.status, mensagem: `Arquivo baixado para ${caminhoDestino}.` };
+  } catch (erro: any) {
+    return { ok: false, mensagem: `Falha de rede ao baixar da nuvem: ${erro?.message || erro}` };
   }
 }
 

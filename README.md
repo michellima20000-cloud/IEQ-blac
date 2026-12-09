@@ -32,7 +32,12 @@ O plano gratuito do Render expira o Postgres em ~30 dias. Se a API responder **H
 1. Criar/recriar o Postgres no painel do Render e copiar a **connection string externa**.
 2. Atualizar `DATABASE_URL` do serviço `ieq-black` com essa string e salvar (dispara redeploy).
 3. Sincronizar o schema (sem apagar dados): `POST /api/v1/setup-db/sync` com o header `x-setup-secret`.
-4. Restaurar os dados do último backup (ver seção "Restaurar um Backup") — o backup copiado para a nuvem é a única cópia que sobreviveu ao container.
+4. Restaurar os dados do último backup:
+   ```bash
+   cd backend
+   node --experimental-strip-types scripts/restaurar-backup.mjs --nuvem backups/<arquivo>.sql.enc \
+     --chave "$BACKUP_ENCRYPTION_KEY" --banco "<DATABASE_URL>"
+   ```
 5. Conferir `GET /api/v1/health` → `"database":"ok"`.
 
 **Enquanto o banco está fora do ar:** a vitrine pública e o login respondem **503 com mensagem amigável** e as telas mostram "Tentar novamente" (nenhum dado é perdido; o sistema volta sozinho quando a conexão voltar).
@@ -216,6 +221,25 @@ aws s3 cp s3://ieq-backup-nuvem/backups/ ./backups --endpoint-url https://<ACCOU
 Fotos, vídeos e logos **não** ficam em arquivos soltos: eles são gravados como bytes no PostgreSQL
 (tabelas `midia_arquivo_partes` e `arquivos_igreja`) e voltam junto com o dump do banco.
 Por isso, **restaurar o dump do banco já restaura a vitrine inteira** (fotos, vídeos e logo).
+
+### 4. Script de restauração (tudo em um comando)
+```bash
+cd backend
+
+# listar backups locais e os que estão na nuvem
+node --experimental-strip-types scripts/restaurar-backup.mjs --listar
+
+# restaurar de um arquivo local
+node --experimental-strip-types scripts/restaurar-backup.mjs \
+  --arquivo ./backups/backup_ieq_2026-12-09T00-00-00-000Z.sql.enc \
+  --chave "$BACKUP_ENCRYPTION_KEY" --banco "$DATABASE_URL"
+
+# restaurar direto do bucket (baixa, descriptografa e aplica)
+node --experimental-strip-types scripts/restaurar-backup.mjs \
+  --nuvem backups/backup_ieq_2026-12-09T00-00-00-000Z.sql.enc \
+  --chave "$BACKUP_ENCRYPTION_KEY" --banco "$DATABASE_URL"
+```
+O script usa o `psql` para aplicar o dump (`--somente-descriptografar` gera o `.sql` sem tocar no banco).
 
 ---
 

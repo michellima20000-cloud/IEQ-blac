@@ -543,6 +543,12 @@ export class BackupService {
 
     const partes: string[] = [];
     if (mensagemAlerta) partes.push(mensagemAlerta);
+    if (STORAGE_CONFIG.backup.usandoChavePadrao) {
+      partes.push(
+        'ATENÇÃO: BACKUP_ENCRYPTION_KEY não configurada — os backups usam a chave padrão (pública no código). Defina a variável no painel do Render.'
+      );
+      if (status === 'SAUDAVEL') status = 'ATENCAO';
+    }
     if (nuvemEmFalha) {
       partes.push(
         'O último backup ainda NÃO foi copiado para a nuvem (bucket externo). Um redeploy pode apagar o arquivo do servidor.'
